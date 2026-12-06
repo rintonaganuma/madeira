@@ -292,7 +292,7 @@ final class JITCoordinator: ObservableObject {
         status = nil
         connectionProblem = nil
         if resolvedMethod == .trollStore {
-            enableResolved(completion: completion)
+            enableResolved(completion)
             return
         }
         ensureLoopback(then: { [weak self] restoreOnFailure in
