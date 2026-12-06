@@ -2068,7 +2068,7 @@ struct LibraryLargeTitle: ToolbarContent {
 }
 
 /// The title, then a bolt for JIT: a thin outline in the title's colour until
-/// the debugger is attached, then filled in the accent colour (LibraryJITState;
+/// JIT is available, then filled in the accent colour (LibraryJITState;
 /// the SF Symbols replace effect animates the change).
 /// The bolt is as tall as the title's capitals and centred on them: an SF
 /// Symbol at the title's own size is nearly twice the height of its M.
@@ -2093,7 +2093,7 @@ struct LibraryTitleText: View {
     }
 }
 
-/// Whether JIT is available (the debugger is attached), checked every 2 s like
+/// Whether JIT is available, checked every 2 s like
 /// LibraryStatus. Shared by the title's bolt and the Enable JIT buttons, which
 /// are disabled once it is.
 final class LibraryJITState: ObservableObject {

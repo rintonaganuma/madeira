@@ -2428,7 +2428,8 @@ struct ContentView: View {
             switch result {
             case .success:
                 jitStatus = .available
-                logStore.log("JIT enabled! Debugger attached.", level: .success)
+                logStore.log(jitCoordinator.resolvedMethod == .trollStore
+                    ? "JIT enabled by TrollStore." : "JIT enabled! Debugger attached.", level: .success)
                 launchAfterJITEnded(started: true)
             case .failure(let failure):
                 launchAfterJITEnded(started: false)
@@ -2444,8 +2445,8 @@ struct ContentView: View {
         }
     }
 
-    /// Enable JIT finished: a Play that waited for it starts its game, only when the
-    /// debugger is attached (so the start cannot ask for JIT again) and nothing else
+    /// Enable JIT finished: a Play that waited for it starts its game only when JIT
+    /// is ready (so the start cannot ask for JIT again) and nothing else
     /// started meanwhile. A failure drops it: a later Enable JIT starts no game.
     private func launchAfterJITEnded(started: Bool) {
         guard let launch = launchAfterJIT else { return }
@@ -2462,9 +2463,9 @@ struct ContentView: View {
     }
 
     /// Whether a launch may ask for the JIT pool. In the library, `then` makes Play
-    /// enable JIT itself (the same flow as Enable JIT, LocalDevVPN and the Madeira JIT
-    /// shortcut included) and start the game once the debugger is attached; that also
-    /// covers CS_DEBUGGED set with no debugger attached (JIT enabled from StikDebug's
+    /// enable JIT itself (the same flow as Enable JIT, including LocalDevVPN and the
+    /// Madeira JIT shortcut when applicable) and start the game once JIT is ready; that also
+    /// covers CS_DEBUGGED set with no debugger attached (from TrollStore or StikDebug's
     /// own list, which attaches and leaves). Without `then`, the library offers
     /// Madeira's Enable JIT instead of starting a launch that cannot get its pool.
     private func jitReadyForLaunch(inLibrary: Bool, entry: UUID? = nil, then launch: (() -> Void)? = nil) -> Bool {

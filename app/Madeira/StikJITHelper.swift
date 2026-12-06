@@ -101,8 +101,8 @@ enum StikJITHelper {
         return timer
     }
 
-    /// Allocate a JIT memory pool via BRK #0xf00d, then detach the debugger.
-    /// Call this after CS_DEBUGGED is confirmed.
+    /// Allocate a JIT memory pool after CS_DEBUGGED is confirmed.
+    /// Debugger-backed allocation keeps the debugger attached until the caller detaches.
     /// Returns the allocated RX base address and RW mapping, or nil on failure.
     static func allocateAndDetach(poolSize: Int = 128 * 1024 * 1024) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
         guard let result = allocatePool(poolSize: poolSize) else { return nil }
@@ -209,6 +209,13 @@ enum StikJITHelper {
                                    Int(scLayout2Alias), kr), level: .error)
     }
 
+    private static func requestRXRegion(_ size: Int, native: Bool) -> UnsafeMutableRawPointer? {
+        guard native else { return jit26_prepare_region(nil, size) }
+        var address: UInt64 = 0
+        guard jit_allocate_rx_region(&address, size), address != 0 else { return nil }
+        return UnsafeMutableRawPointer(bitPattern: UInt(address))
+    }
+
     // 0 treats JIT as ready whenever CS_DEBUGGED is set, as before, without asking whether a debugger is attached.
     private static let attachCheck = MadeiraConfig.flag("MADEIRA_JIT_ATTACH_CHECK")
 
@@ -220,7 +227,7 @@ enum StikJITHelper {
     /// polls this every 2 s for the whole app run (and waitForDebugger every 0.5 s).
     static var ready: Bool {
         guard SigningStatus.current.debugged else { return false }
-        return !attachCheck || poolTaken || isDebuggerAttached()
+        return poolTaken || TrollStoreJIT.canUseDetachedJIT || !attachCheck || isDebuggerAttached()
     }
 
     /// CS_DEBUGGED is set but nothing can answer a pool request: JIT has to be
@@ -283,12 +290,11 @@ enum StikJITHelper {
         return (mb: mb, exe: found.exe)
     }
 
-    /// Allocate a JIT memory pool via BRK #0xf00d WITHOUT detaching the debugger.
-    /// The debugger stays attached so Wine can use BRK to prepare PE code pages.
+    /// Allocate Madeira's JIT pool through StikDebug, or use a native RX mapping
+    /// when TrollStore enabled JIT on an OS without TXM/SPTM.
     static func allocatePool(poolSize requestedPoolSize: Int = 128 * 1024 * 1024) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
         var poolSize = requestedPoolSize      // ml1036: may shrink to fit, see the hole census below
         poolFailure = nil
-        LogStore.shared.log("Allocating \(poolSize / 1024 / 1024)MB JIT pool via debugger...")
         // madeira-bcd Social Club layout 2: take the [0x7000000000, +4 GB) hold
         // FIRST. Taken at alias time it lost the race on build 348 (GTA log
         // 2026-10-03 08:00: "is not free (kr=3)", the RW alias then landed at
@@ -299,7 +305,15 @@ enum StikJITHelper {
         _ = rwAliasHint()
 
         let debuggerAttached = isDebuggerAttached()
+        let nativeAllocation = !debuggerAttached && TrollStoreJIT.canUseDetachedJIT
+        LogStore.shared.log("Allocating \(poolSize / 1024 / 1024)MB JIT pool "
+                            + (nativeAllocation ? "natively after TrollStore JIT..." : "via debugger..."))
         LogStore.shared.log("[jit-debugger] attached=\(debuggerAttached ? 1 : 0) at the pool request")
+        if nativeAllocation && !SigningStatus.current.debugged {
+            poolFailure = "TrollStore has not enabled JIT for Madeira. Tap Enable JIT and wait for TrollStore to return."
+            LogStore.shared.log("[jit-debugger] TrollStore was selected but CS_DEBUGGED is not set", level: .error)
+            return nil
+        }
         // With no debugger attached, a JIT request fails the launch with a message; 0 lets it crash the app as before.
         // CS_DEBUGGED stays set after a debugger detaches (JIT enabled by a tool
         // that attaches and leaves, or without Madeira's script), and the pool
@@ -308,7 +322,7 @@ enum StikJITHelper {
         // whether a debugger is attached now. The handler cannot take a BRK away
         // from an attached debugger, which sees the exception first, so a wrong
         // reading costs nothing.
-        if !debuggerAttached && MadeiraConfig.flag("MADEIRA_JIT_TRAP_FALLBACK") {
+        if !debuggerAttached && !nativeAllocation && MadeiraConfig.flag("MADEIRA_JIT_TRAP_FALLBACK") {
             jit_arm_trap_fallback()
             LogStore.shared.log("[jit-debugger] no debugger is attached although CS_DEBUGGED is set: "
                 + "an unanswered pool request now fails the launch instead of crashing the app", level: .error)
@@ -357,8 +371,8 @@ enum StikJITHelper {
             }
         }
 
-        // Ask debugger to allocate RX pages (x0=0 triggers _M allocation).
-        // With pin chunks claimed, this should land at a higher address.
+        // Ask the selected allocator for RX pages. With pin chunks claimed,
+        // this should land at a higher address.
         //
         // Two placement constraints (violating either bricks the session):
         // - LOW BOUND: FEX has a position-dependent emit bug below
@@ -705,7 +719,7 @@ enum StikJITHelper {
                                         level: .error)
                 }
             }
-            // ml1040: the debugger allocates first-fit. If a LOWER hole also fits
+            // ml1040: the allocator uses first-fit. If a LOWER hole also fits
             // the final pool size it would win and strand the pool below the
             // window again, so plug those for the duration of the request.
             // ml1097: a hole that CONTAINS or ADJOINS the released placeholder is the
@@ -739,8 +753,9 @@ enum StikJITHelper {
         var rxPtrOpt: UnsafeMutableRawPointer? = nil
         var requestUnanswered = false
         for attempt in 0..<3 {
-            guard let p = jit26_prepare_region(nil, poolSize), p != UnsafeMutableRawPointer(bitPattern: 0) else {
-                LogStore.shared.log("Debugger failed to allocate RX memory (attempt \(attempt))", level: .error)
+            guard let p = requestRXRegion(poolSize, native: nativeAllocation),
+                  p != UnsafeMutableRawPointer(bitPattern: 0) else {
+                LogStore.shared.log("\(nativeAllocation ? "Native" : "Debugger") failed to allocate RX memory (attempt \(attempt))", level: .error)
                 requestUnanswered = true
                 break
             }
@@ -775,7 +790,7 @@ enum StikJITHelper {
             let got = vm_address_t(bitPattern: p)
             if got == pa.base {
                 pairSecond = takeSecondRegion(above: got + vm_address_t(poolSize), want: requestedPoolSize - poolSize, pageFit: pageFit,
-                                              exeWindow: (exeWinBase, exeWinSize))
+                                              exeWindow: (exeWinBase, exeWinSize), native: nativeAllocation)
             }
             if let second = pairSecond {
                 let midNote = poolMid.map { String(format: ", region M 0x%lx+%luMB (pool-mid)", Int($0.base), Int($0.size >> 20)) } ?? ""
@@ -799,7 +814,7 @@ enum StikJITHelper {
                         rxPtrOpt = nil
                     }
                     var replaced = false
-                    if let q = jit26_prepare_region(nil, pairSingle), q != UnsafeMutableRawPointer(bitPattern: 0) {
+                    if let q = requestRXRegion(pairSingle, native: nativeAllocation), q != UnsafeMutableRawPointer(bitPattern: 0) {
                         let qa = Int(bitPattern: q)
                         let qGuest = qa + pairSingle > guestLo && qa < guestHi
                         if qa >= goodLow && !qGuest && !overlapsExeWindow(vm_address_t(qa), vm_address_t(pairSingle)) {
@@ -813,7 +828,8 @@ enum StikJITHelper {
                                                        qa, pairSingle >> 20, dkr), level: .error)
                         }
                     } else {
-                        LogStore.shared.log("Debugger failed to allocate RX memory (pool-pair fallback, \(pairSingle >> 20)MB)", level: .error)
+                        LogStore.shared.log("\(nativeAllocation ? "Native allocator" : "Debugger") failed to allocate RX memory "
+                            + "(pool-pair fallback, \(pairSingle >> 20)MB)", level: .error)
                     }
                     if replaced {
                         LogStore.shared.log("[pool-split] ml1036 pair fallback: the pool is \(poolSize >> 20)MB in one region, "
@@ -831,10 +847,13 @@ enum StikJITHelper {
             if requestUnanswered && !debuggerAttached {
                 // Nothing answered the BRK: there is no pool and no placement to
                 // re-roll, so the app stays up and says what to do.
-                poolFailure = noDebuggerMessage
-                LogStore.shared.log("[jit-debugger] the pool request was not answered: no debugger is attached. "
-                    + "Enable JIT with Madeira's Enable JIT button, so that StikDebug attaches with Madeira's "
-                    + "script and stays attached until the game starts.", level: .error)
+                poolFailure = nativeAllocation
+                    ? "TrollStore enabled JIT, but Madeira could not allocate executable memory. Restart Madeira and try again."
+                    : noDebuggerMessage
+                LogStore.shared.log(nativeAllocation
+                    ? "[jit-debugger] TrollStore JIT was enabled, but the native RX mapping failed"
+                    : "[jit-debugger] the pool request was not answered: no debugger is attached. Enable JIT with Madeira's Enable JIT button, so that StikDebug attaches with Madeira's script and stays attached until the game starts.",
+                    level: .error)
                 return nil
             }
             poolFailure = requestUnanswered
@@ -987,7 +1006,8 @@ enum StikJITHelper {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var lowRegion: (base: vm_address_t, size: vm_address_t)? = nil
         if ["1", "on", "true", "yes"].contains(lowValue) {
-            lowRegion = takeLowRegion(poolRx: rxAddrV, exeWindow: (exeWinBase, exeWinSize), pageFit: pageFit)
+            lowRegion = takeLowRegion(poolRx: rxAddrV, exeWindow: (exeWinBase, exeWinSize), pageFit: pageFit,
+                                      native: nativeAllocation)
         }
         // Region C is taken and its alias failed: give it back, the pool works as without it.
         func dropLowRegion(_ why: String) {
@@ -1023,7 +1043,7 @@ enum StikJITHelper {
         // 624/608/592MB, God of War 560MB) and the census above shrinks the pool
         // to it. GTA's Social Club then cannot get the 240MB copy of libcef.dll.
         // The run above the stack (258-325MB in the same logs) is taken here as a
-        // second debugger region and both are aliased as ONE pool span with one
+        // second RX region and both are aliased as ONE pool span with one
         // RX->RW distance, so ntdll and FEX keep a single [RX, RX+size) range;
         // WINE_IOS_JIT_HOLE tells ntdll never to hand out the part in between.
         // Costs the second region's size in footprint (debugger-blessed pages are
@@ -1035,7 +1055,7 @@ enum StikJITHelper {
             if poolSize >= requestedPoolSize {
                 LogStore.shared.log("[pool-split] the pool got its full \(poolSize >> 20)MB in one region — no split needed")
             } else if let second = pairSecond ?? takeSecondRegion(above: rxAddrV + vm_address_t(poolSize), want: requestedPoolSize - poolSize, pageFit: pageFit,
-                                                                  exeWindow: (exeWinBase, exeWinSize)) {
+                                                                  exeWindow: (exeWinBase, exeWinSize), native: nativeAllocation) {
                 if pageFit {
                     LogStore.shared.log("[pool-split] page-fit A=\(poolSize >> 10)KB B=\(second.size >> 10)KB usable=\((vm_address_t(poolSize) + second.size + (poolMid?.size ?? 0)) >> 10)KB budget=\(requestedPoolSize >> 10)KB; native mappings retained")
                 }
@@ -1070,7 +1090,9 @@ enum StikJITHelper {
                             LogStore.shared.log(midLayoutText(rxA: rxAddrV, sizeA: poolSize, second: second), level: .success)
                         }
                         lowReady(rwLow, low, rw)
-                        LogStore.shared.log("JIT pool ready (debugger still attached).", level: .success)
+                        LogStore.shared.log(nativeAllocation
+                            ? "JIT pool ready (native TrollStore allocation)." : "JIT pool ready (debugger still attached).",
+                            level: .success)
                         poolTaken = true
                         return (rx: rxPtr, rw: rwPtr, size: span)
                     }
@@ -1116,7 +1138,9 @@ enum StikJITHelper {
                     } else {
                         LogStore.shared.log(midLayoutText(rxA: rxAddrV, sizeA: poolSize, second: second), level: .success)
                     }
-                    LogStore.shared.log("JIT pool ready (debugger still attached).", level: .success)
+                    LogStore.shared.log(nativeAllocation
+                        ? "JIT pool ready (native TrollStore allocation)." : "JIT pool ready (debugger still attached).",
+                        level: .success)
                     poolTaken = true
                     return (rx: rxPtr, rw: rwPtr, size: span)
                 }
@@ -1142,7 +1166,9 @@ enum StikJITHelper {
                 let exempt = jit_make_region_no_footprint(rwPtr, poolSize, "pool-RW-alias")
                 LogStore.shared.log("[no-footprint] pool applied=\(exempt)", level: exempt ? .success : .error)
                 lowReady(rwLow, low, rw)
-                LogStore.shared.log("JIT pool ready (debugger still attached).", level: .success)
+                LogStore.shared.log(nativeAllocation
+                    ? "JIT pool ready (native TrollStore allocation)." : "JIT pool ready (debugger still attached).",
+                    level: .success)
                 poolTaken = true
                 return (rx: rxPtr, rw: rwPtr, size: poolSize)
             }
@@ -1266,7 +1292,9 @@ enum StikJITHelper {
         // the UI view. Detail (kr / footprint delta) is in the jit_log lines.
         LogStore.shared.log("[no-footprint] pool applied=\(exempt)", level: exempt ? .success : .error)
 
-        LogStore.shared.log("JIT pool ready (debugger still attached).", level: .success)
+        LogStore.shared.log(nativeAllocation
+            ? "JIT pool ready (native TrollStore allocation)." : "JIT pool ready (debugger still attached).",
+            level: .success)
         poolTaken = true
 
         return (rx: rxPtr, rw: rwPtr, size: poolSize)
@@ -1349,7 +1377,7 @@ enum StikJITHelper {
         return text + " are never handed out"
     }
 
-    /// madeira-bcd split pool: the second debugger region. It is the largest free
+    /// madeira-bcd split pool: the second RX region. It is the largest free
     /// run between the first region and the dyld shared region (0x180000000), at
     /// most `want` (rounded up to 16MB by default, down to 16KB with page-fit)
     /// and at least 64MB. The debugger allocates
@@ -1359,7 +1387,8 @@ enum StikJITHelper {
     /// nothing else lands inside the pool's span. Returns nil, holding nothing,
     /// when no run qualifies or the region landed anywhere else.
     private static func takeSecondRegion(above aEnd: vm_address_t, want: Int, pageFit: Bool,
-                                         exeWindow: (base: vm_address_t, size: vm_address_t))
+                                         exeWindow: (base: vm_address_t, size: vm_address_t),
+                                         native: Bool)
         -> (base: vm_address_t, size: vm_address_t)? {
         guard want > 0 else { return nil }
         let ceiling: vm_address_t = 0x180000000           // SHARED_REGION_BASE_ARM64
@@ -1387,10 +1416,11 @@ enum StikJITHelper {
                 if a == h.base { plugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
             }
         }
-        let got = jit26_prepare_region(nil, Int(size))
+        let got = requestRXRegion(Int(size), native: native)
         for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
         guard let p = got, p != UnsafeMutableRawPointer(bitPattern: 0) else {
-            LogStore.shared.log("[pool-split] the debugger did not allocate the second region (\(size >> 20)MB) — the pool "
+            LogStore.shared.log("[pool-split] the \(native ? "native allocator" : "debugger") did not allocate "
+                + "the second region (\(size >> 20)MB) — the pool "
                 + "stays one region", level: .error)
             return nil
         }
@@ -1419,7 +1449,7 @@ enum StikJITHelper {
                         if a == h.base { mplugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
                     }
                 }
-                let mgot = jit26_prepare_region(nil, Int(msize))
+                let mgot = requestRXRegion(Int(msize), native: native)
                 for (a, sz) in mplugs { vm_deallocate(mach_task_self_, a, sz) }
                 if let mp = mgot, mp != UnsafeMutableRawPointer(bitPattern: 0) {
                     let m = vm_address_t(bitPattern: mp)
@@ -1434,7 +1464,8 @@ enum StikJITHelper {
                             + "at 0x%lx — released (kr=%d)", Int(m), Int(run.base), dkr), level: .error)
                     }
                 } else {
-                    LogStore.shared.log("[pool-split] pool-mid: the debugger did not allocate the third region (\(msize >> 20)MB)",
+                    LogStore.shared.log("[pool-split] pool-mid: the \(native ? "native allocator" : "debugger") did not allocate "
+                        + "the third region (\(msize >> 20)MB)",
                                         level: .error)
                 }
             }
@@ -1450,7 +1481,7 @@ enum StikJITHelper {
                 } else { vm_deallocate(mach_task_self_, a, vm_size_t(g.size)) }
             }
         }
-        LogStore.shared.log(String(format: "[pool-split] second debugger region 0x%lx+%luMB (free runs above the pool: %@); "
+        LogStore.shared.log(String(format: "[pool-split] second RX region 0x%lx+%luMB (free runs above the pool: %@); "
             + "between the regions: %luKB, %luKB of it free and now held PROT_NONE",
             Int(b), Int(size >> 20), desc, Int(b - aEnd) >> 10, held >> 10))
         return (b, size)
@@ -1473,7 +1504,8 @@ enum StikJITHelper {
     /// when no run qualifies or the region landed anywhere else.
     private static func takeLowRegion(poolRx: vm_address_t,
                                       exeWindow: (base: vm_address_t, size: vm_address_t),
-                                      pageFit: Bool)
+                                      pageFit: Bool,
+                                      native: Bool)
         -> (base: vm_address_t, size: vm_address_t)? {
         let lowFloor: vm_address_t = 0x119000000            // the pool's own low bound (mode A, see above)
         let marginText = (MadeiraConfig.gameValue("pool-low-margin") ?? MadeiraConfig.get("pool-low-margin") ?? "")
@@ -1514,10 +1546,11 @@ enum StikJITHelper {
                 if a == h.base { plugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
             }
         }
-        let got = jit26_prepare_region(nil, Int(size))
+        let got = requestRXRegion(Int(size), native: native)
         for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
         guard let p = got, p != UnsafeMutableRawPointer(bitPattern: 0) else {
-            LogStore.shared.log("[pool-low] the debugger did not allocate region C (\(size >> 20)MB) -- code buffers stay "
+            LogStore.shared.log("[pool-low] the \(native ? "native allocator" : "debugger") did not allocate region C "
+                + "(\(size >> 20)MB) -- code buffers stay "
                 + "in the pool", level: .error)
             return nil
         }
@@ -1659,6 +1692,11 @@ enum StikJITHelper {
 
     /// Detach the debugger. Call this after Wine is done loading PE DLLs.
     static func detachDebugger() {
+        guard isDebuggerAttached() else {
+            setenv("MADEIRA_DETACHED", "1", 1)
+            LogStore.shared.log("[jit-debugger] no debugger to detach; native JIT remains enabled")
+            return
+        }
         LogStore.shared.log("Detaching debugger...")
         jit26_detach()
         // task #34: signal in-process waiters (share-probe poller). CS_DEBUGGED

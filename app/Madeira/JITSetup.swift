@@ -8,16 +8,81 @@ import UniformTypeIdentifiers
 
 enum JITMethod: String, CaseIterable, Identifiable {
     case automatic
+    case trollStore
     case stikDebug
     case builtIn
 
     var id: String { rawValue }
+    static var availableCases: [JITMethod] {
+        allCases.filter { $0 != .trollStore || TrollStoreJIT.supportedOS }
+    }
+
     var title: String {
         switch self {
         case .automatic: return "Automatic"
+        case .trollStore: return "TrollStore"
         case .stikDebug: return "StikDebug"
         case .builtIn: return "Built-in StikJIT"
         }
+    }
+}
+
+enum TrollStoreJIT {
+    static var supportedOS: Bool {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return version.majorVersion == 17 && version.minorVersion == 0
+    }
+
+    static var canUseDetachedJIT: Bool {
+        isSelected && supportedOS
+    }
+
+    static var isSelected: Bool {
+        UserDefaults.standard.string(forKey: "madeiraJITMethod") == JITMethod.trollStore.rawValue
+    }
+
+    @MainActor
+    static func enableJIT(completion: @escaping (Result<Void, Error>) -> Void) {
+        guard supportedOS else {
+            completion(.failure(error("TrollStore JIT is supported only on iOS 17.0, where TXM/SPTM is not present.")))
+            return
+        }
+        guard let bundleID = Bundle.main.bundleIdentifier else {
+            completion(.failure(error("Madeira could not determine its bundle identifier for TrollStore.")))
+            return
+        }
+        var components = URLComponents()
+        components.scheme = "apple-magnifier"
+        components.host = "enable-jit"
+        components.queryItems = [URLQueryItem(name: "bundle-id", value: bundleID)]
+        guard let url = components.url else {
+            completion(.failure(error("Madeira could not create the TrollStore JIT request.")))
+            return
+        }
+
+        LogStore.shared.log("Opening TrollStore to enable JIT for \(bundleID)…")
+        UIApplication.shared.open(url) { opened in
+            guard opened else {
+                completion(.failure(error("TrollStore could not be opened. Install TrollStore and try again.")))
+                return
+            }
+            let deadline = Date().addingTimeInterval(90)
+            let timer = Timer(timeInterval: 0.5, repeats: true) { timer in
+                if SigningStatus.current.debugged {
+                    timer.invalidate()
+                    LogStore.shared.log("TrollStore enabled JIT (CS_DEBUGGED set; no debugger attached).", level: .success)
+                    completion(.success(()))
+                } else if Date() >= deadline {
+                    timer.invalidate()
+                    completion(.failure(error("TrollStore did not enable JIT. Confirm TrollStore is installed and supports this iOS version, then try again.")))
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private static func error(_ message: String) -> NSError {
+        NSError(domain: "MadeiraJIT", code: 21, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }
 
@@ -226,6 +291,10 @@ final class JITCoordinator: ObservableObject {
         error = nil
         status = nil
         connectionProblem = nil
+        if resolvedMethod == .trollStore {
+            enableResolved(completion)
+            return
+        }
         ensureLoopback(then: { [weak self] restoreOnFailure in
             self?.enableResolved { result in
                 // Nothing will hold the network open now: put back what the shortcut changed.
@@ -311,6 +380,24 @@ final class JITCoordinator: ObservableObject {
         switch resolvedMethod {
         case .automatic:
             assertionFailure("Automatic must resolve to a concrete JIT method")
+        case .trollStore:
+            guard TrollStoreJIT.supportedOS else {
+                let message = L("TrollStore JIT is supported only on iOS 17.0, where TXM/SPTM is not present.")
+                error = message
+                completion(.failure(NSError(domain: "MadeiraJIT", code: 21,
+                                            userInfo: [NSLocalizedDescriptionKey: message])))
+                return
+            }
+            busy = true
+            status = L("Waiting for TrollStore…")
+            TrollStoreJIT.enableJIT { [weak self] result in
+                Task { @MainActor in
+                    self?.busy = false
+                    self?.status = (try? result.get()).map { _ in L("TrollStore enabled JIT.") }
+                    if case .failure(let failure) = result { self?.error = failure.localizedDescription }
+                    completion(result)
+                }
+            }
         case .stikDebug:
             guard StikJITHelper.isAvailable else {
                 let message = L("StikDebug is not installed. Install it or choose Built-in StikJIT.")
@@ -541,7 +628,7 @@ struct JITSettingsSection: View {
     var body: some View {
         Section {
             Picker("JIT method", selection: $coordinator.method) {
-                ForEach(JITMethod.allCases) { method in
+                ForEach(JITMethod.availableCases) { method in
                     Text(method.title).tag(method)
                 }
             }
@@ -576,7 +663,11 @@ struct JITSettingsSection: View {
         } header: {
             Text("JIT")
         } footer: {
-            Text("When LocalDevVPN can't reach this device, Enable JIT runs your \(JITNetworkShortcut.name) shortcut: it turns Cellular Data off when there's no Wi-Fi and connects LocalDevVPN, then puts both back once the game has started. Each run opens Shortcuts for a moment.")
+            if coordinator.method == .trollStore {
+                Text("TrollStore supports this JIT method on iOS 17.0. Madeira creates its executable memory directly; no pairing file or LocalDevVPN is needed.")
+            } else {
+                Text("When LocalDevVPN can't reach this device, Enable JIT runs your \(JITNetworkShortcut.name) shortcut: it turns Cellular Data off when there's no Wi-Fi and connects LocalDevVPN, then puts both back once the game has started. Each run opens Shortcuts for a moment.")
+            }
         }
     }
 }
@@ -600,7 +691,7 @@ struct JITSetupView: View {
             Form {
                 Section {
                     Picker("Method", selection: $coordinator.method) {
-                        ForEach(JITMethod.allCases) { method in
+                        ForEach(JITMethod.availableCases) { method in
                             Text(method.title).tag(method)
                         }
                     }
@@ -618,7 +709,7 @@ struct JITSetupView: View {
                     Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
                 }
 
-                if coordinator.method != .stikDebug {
+                if coordinator.method == .builtIn || coordinator.method == .automatic {
                     Section {
                         LabeledContent("Pairing", value: pairingLabel)
                         if OnDevicePairing.isSupported {
@@ -649,7 +740,7 @@ struct JITSetupView: View {
                             coordinator.resetDDI()
                         }.disabled(coordinator.busy)
                     }
-                } else {
+                } else if coordinator.method == .stikDebug {
                     Section {
                         if StikJITHelper.isAvailable {
                             Button("Enable JIT with StikDebug") { coordinator.enable() { _ in } }
@@ -659,6 +750,13 @@ struct JITSetupView: View {
                         }
                     } footer: {
                         Text("StikDebug needs a pairing file and an active LocalDevVPN connection. Madeira sends its own script automatically.")
+                    }
+                } else {
+                    Section {
+                        Text("TrollStore's JIT action briefly attaches and detaches from Madeira. Madeira then creates its JIT pool directly; this path is available on iOS 17.0, before TXM/SPTM.")
+                        Button("Enable JIT with TrollStore") { coordinator.enable() { _ in } }
+                    } header: {
+                        Text("TrollStore")
                     }
                 }
 
