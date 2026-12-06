@@ -243,7 +243,7 @@ assert 'let available = r.size > keep ? r.size - keep : 0' in low
 assert 'poolRunSize(available: available, wanted: available, pageFit: pageFit)' in low
 assert 'runs.contains(where: { $0.base < r.base && $0.size >= margin }) ? 0 : margin' in low
 assert 'guard let best = best, size >= 64 << 20' in low
-assert 'exeWindow: (exeWinBase, exeWinSize), pageFit: pageFit)' in swift
+assert 'exeWindow: (exeWinBase, exeWinSize), native: nativeAllocation)' in swift
 allocator = (root / 'app/Madeira/JITAllocator.c').read_text()
 prepare = function(allocator, 'void *jit26_prepare_region(')
 assert 'register size_t x1 __asm__("x1") = len;' in prepare

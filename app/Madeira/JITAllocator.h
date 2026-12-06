@@ -28,6 +28,10 @@ void jit_region_destroy(JITRegion *region);
 /// changes nothing if the private ownership API refuses.
 bool jit_make_region_no_footprint(void *addr, size_t size, const char *label);
 
+// Allocate an RX view backed by a named RWX memory entry. Used when TrollStore
+// has enabled JIT without leaving a debugger attached.
+bool jit_allocate_rx_region(uint64_t *address, size_t size);
+
 // Get the RW (writable) pointer. Write generated code here.
 void *jit_region_rw_ptr(JITRegion *region);
 

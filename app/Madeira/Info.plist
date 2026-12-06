@@ -65,6 +65,7 @@
 	<string>public.app-category.games</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
+		<string>apple-magnifier</string>
 		<string>stikdebug</string>
 		<string>stikjit</string>
 		<string>localdevvpn</string>

@@ -211,6 +211,51 @@ JITRegion *jit_region_create(size_t size) {
     return region;
 }
 
+bool jit_allocate_rx_region(uint64_t *address, size_t size) {
+    if (!address || !size) return false;
+    size = align_to_page(size);
+
+    mach_port_t task = mach_task_self();
+    memory_object_size_t entry_size = (memory_object_size_t)size;
+    mach_port_t mem_entry = MACH_PORT_NULL;
+    kern_return_t kr = mach_make_memory_entry_64(
+        task,
+        &entry_size,
+        0,
+        MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+        &mem_entry,
+        MACH_PORT_NULL
+    );
+    if (kr != KERN_SUCCESS) {
+        jit_log("RX memory entry creation failed: %s (kr=%d)", mach_error_string(kr), kr);
+        return false;
+    }
+
+    mach_vm_address_t rx_addr = 0;
+    kr = vm_map(
+        task,
+        (vm_address_t *)&rx_addr,
+        size,
+        0,
+        VM_FLAGS_ANYWHERE,
+        mem_entry,
+        0,
+        FALSE,
+        VM_PROT_READ | VM_PROT_EXECUTE,
+        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+        VM_INHERIT_DEFAULT
+    );
+    mach_port_deallocate(task, mem_entry);
+    if (kr != KERN_SUCCESS) {
+        jit_log("RX memory mapping failed: %s (kr=%d)", mach_error_string(kr), kr);
+        return false;
+    }
+
+    *address = (uint64_t)rx_addr;
+    jit_log("Native RX region allocated at %p (size=%zu)", (void *)(uintptr_t)rx_addr, size);
+    return true;
+}
+
 // ml358: make an ALREADY-MAPPED region jetsam-exempt.
 //
 // jit_region_create() marks its memory entry NO_FOOTPRINT, but the production

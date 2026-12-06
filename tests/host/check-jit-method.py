@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static integration checks for StikDebug and the iOS 26 built-in JIT helper."""
+"""Static integration checks for TrollStore, StikDebug and the built-in JIT helper."""
 
 from pathlib import Path
 import plistlib
@@ -10,6 +10,8 @@ app = root / "app/Madeira"
 project = (root / "app/Madeira.xcodeproj/project.pbxproj").read_text()
 stik = (app / "StikJITHelper.swift").read_text()
 setup = (app / "JITSetup.swift").read_text()
+allocator = (app / "JITAllocator.c").read_text()
+allocator_header = (app / "JITAllocator.h").read_text()
 host = (app / "JITBuiltInHost.swift").read_text()
 messages = (app / "JITBuiltInMessages.swift").read_text()
 helper = (root / "app/MadeiraJITHelper/MadeiraJITHelper.swift").read_text()
@@ -63,13 +65,27 @@ require(("jit_check_debugged()" in ready or "SigningStatus.current.debugged" in 
 resolved = function(setup, "var resolvedMethod: JITMethod")
 require("StikJITHelper.isAvailable ? .stikDebug : .builtIn" in resolved,
         "Automatic prefers installed StikDebug, then Built-in StikJIT")
+require("case trollStore" in setup and "components.scheme = \"apple-magnifier\"" in setup
+        and 'components.host = "enable-jit"' in setup
+        and 'URLQueryItem(name: "bundle-id", value: bundleID)' in setup,
+        "TrollStore uses its documented apple-magnifier enable-jit URL")
+require("TrollStoreJIT.canUseDetachedJIT" in ready
+        and "jit_allocate_rx_region(&address, size)" in stik
+        and "jit_allocate_rx_region" in allocator_header
+        and "MAP_MEM_NAMED_CREATE" in function(allocator, "bool jit_allocate_rx_region("),
+        "TrollStore's detached CS_DEBUGGED state uses a native executable-region allocator")
+require("version.majorVersion == 17 && version.minorVersion == 0" in setup
+        and "supportedOS" in setup,
+        "TrollStore mode is limited to the supported pre-TXM iOS release")
 coordinator_enable = function(setup, "func enable(completion:")
 coordinator_route = function(setup, "private func enableResolved(")
 require("ensureLoopback" in coordinator_enable and "self?.enableResolved" in coordinator_enable
         and "switch resolvedMethod" in coordinator_route
+        and "TrollStoreJIT.enableJIT" in coordinator_route
         and "enableBuiltIn(completion: completion)" in coordinator_route
-        and setup.count("StikJITHelper.enableJIT") == 1,
-        "the coordinator routes each selected JIT method once, after the loopback check")
+        and setup.count("StikJITHelper.enableJIT") == 1
+        and coordinator_enable.index("if resolvedMethod == .trollStore") < coordinator_enable.index("ensureLoopback("),
+        "the coordinator bypasses VPN setup for TrollStore and checks loopback for debugger methods")
 require("JITSetupView()" in content and "JITSettingsSection()" in library,
         "JIT setup is reachable from the main flow and Settings")
 require('dictionary["public_key"]' in setup
@@ -130,6 +146,8 @@ with (app / "Info.plist").open("rb") as f:
     app_plist = plistlib.load(f)
 require("stikdebug" in app_plist["LSApplicationQueriesSchemes"],
         "the app may detect the canonical StikDebug URL scheme")
+require("apple-magnifier" in app_plist["LSApplicationQueriesSchemes"],
+        "the app is permitted to open TrollStore's JIT URL scheme")
 with (root / "app/MadeiraJITHelper/Info.plist").open("rb") as f:
     helper_plist = plistlib.load(f)
 extension_info = helper_plist.get("NSExtension", {})

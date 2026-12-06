@@ -1,9 +1,9 @@
 # JIT setup
 
-Madeira needs an attached debugger to create executable memory on iOS. It can
-use either the StikDebug app or its built-in StikJIT helper. Both methods send
-the same bundled `madeira-jit.js` debugger script to the current Madeira
-process.
+Madeira can enable JIT through TrollStore on iOS 17.0, or use an attached
+debugger through StikDebug or its built-in StikJIT helper on newer iOS
+versions. The debugger methods send the same bundled `madeira-jit.js` script
+to the current Madeira process.
 
 ## Automatic selection
 
@@ -20,12 +20,38 @@ later) and **In-app with pairing file** both select Built-in StikJIT,
 method unchanged.
 
 **Play** enables JIT itself when it is off: it runs the same flow as **Enable
-JIT** (the loopback check and the Madeira JIT shortcut included), then starts
-the game once the debugger is attached. Meanwhile the button reads **Starting
+JIT** (including the selected method's network setup when needed), then starts
+the game once JIT is ready. Meanwhile the button reads **Starting
 JIT**, with a spinner, and the game's page stays open. If JIT does not come on, the usual
 error is shown and the game is not started; enabling JIT later starts nothing.
 This also covers JIT enabled from StikDebug's own list, which sets CS_DEBUGGED
 and leaves, so no debugger is attached.
+
+## TrollStore
+
+TrollStore 2.0.12+ documents the `apple-magnifier://enable-jit?bundle-id=…`
+action ([URL scheme](https://github.com/opa334/TrollStore#url-scheme)); its
+[`jit.m`](https://github.com/opa334/TrollStore/blob/main/RootHelper/jit.m)
+uses `PT_ATTACHEXC`, waits 100 ms, then sends `PT_DETACH`. The action opens
+Madeira and briefly attaches to and detaches from its process. The `CS_DEBUGGED` flag
+remains set, but there is no live debugger to service Madeira's iOS 26 BRK
+protocol. Madeira therefore uses its native executable-memory allocator for
+this method instead of sending BRK requests. This path is for iOS 17.0, before
+TXM/SPTM; on TXM/SPTM devices every executable region needs to be prepared over
+the live debugger connection.
+
+1. Install Madeira with TrollStore, preserving the app entitlements.
+2. Choose **TrollStore** under **Settings → JIT**.
+3. Tap **Enable JIT** or **Play**. Madeira opens TrollStore and waits for
+   `CS_DEBUGGED` to appear before creating its JIT pool.
+
+Madeira's app entitlements already include `get-task-allow` and
+`com.apple.security.cs.allow-jit` (`app/Madeira/Madeira.entitlements`).
+TrollStore documents that it preserves app entitlements and supports iOS
+14.0–17.0; Madeira's minimum deployment target is iOS 17.0, so the supported
+overlap is iOS 17.0. This method does not need StikDebug, a pairing file,
+LocalDevVPN, or the Madeira JIT shortcut. If TrollStore does not set
+`CS_DEBUGGED`, Madeira reports the failure and does not start the game.
 
 ## StikDebug
 
